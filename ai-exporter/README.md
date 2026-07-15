@@ -229,5 +229,5 @@ The extension runs entirely in your browser. It requests only `downloads`, `stor
 
 ## Developer info
 
-Ahsanul Imam Ovi
+Ahsanul Imam Ovi \n
 Software Engineer at NaniteX
