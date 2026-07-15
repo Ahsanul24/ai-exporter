@@ -18,7 +18,7 @@
   if (window.__aieInjected) return;
   window.__aieInjected = true;
 
-  const VERSION = "3.3.0";
+  const VERSION = "3.4.0";
 
   const HOST = location.hostname;
 
@@ -1252,11 +1252,24 @@
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
-  function exportAsPDF(el) {
-    try {
+  /* Merge blocks from one or more picked elements; responses are
+     separated by a horizontal rule in the exported document. */
+  function collectBlocks(els) {
+    const all = [];
+    for (const el of els) {
       const blocks = extractBlocks(el);
+      if (!blocks.length) continue;
+      if (all.length) all.push({ type: "hr", quote: false });
+      all.push(...blocks);
+    }
+    return all;
+  }
+
+  function exportAsPDF(els) {
+    try {
+      const blocks = collectBlocks(els);
       if (!blocks.length) {
-        showToast("Nothing exportable found in the selected element.", true);
+        showToast("Nothing exportable found in the selection.", true);
         return;
       }
       const doc = buildPdf(blocks);
@@ -1268,11 +1281,11 @@
     }
   }
 
-  function exportAsDocx(el) {
+  function exportAsDocx(els) {
     try {
-      const blocks = extractBlocks(el);
+      const blocks = collectBlocks(els);
       if (!blocks.length) {
-        showToast("Nothing exportable found in the selected element.", true);
+        showToast("Nothing exportable found in the selection.", true);
         return;
       }
       buildDocxBlob(blocks)
@@ -1366,7 +1379,13 @@
 
   const pickerBanner = document.createElement("div");
   pickerBanner.id = "aie-picker-banner";
-  pickerBanner.textContent = "Click the response you want to export — press Esc to cancel";
+  pickerBanner.innerHTML =
+    '<span id="aie-picker-msg">Click the responses you want to export — Esc to cancel</span>' +
+    '<button id="aie-picker-export" type="button">Export (0)</button>' +
+    '<button id="aie-picker-cancel" type="button" aria-label="Cancel picking" title="Cancel (Esc)">' +
+      '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">' +
+        '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>' +
+      "</svg></button>";
   pickerBanner.style.display = "none";
 
   const highlightBox = document.createElement("div");
@@ -1398,7 +1417,7 @@
     showToast._t = setTimeout(() => (toast.style.display = "none"), 3500);
   }
 
-  let pendingElement = null;
+  let pendingElements = [];
 
   fab.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1430,7 +1449,7 @@
         startPicker();
         return;
       }
-      pendingElement = el;
+      pendingElements = [el];
       formatMenu.style.display = "flex";
     } else if (action === "pick") {
       startPicker();
@@ -1443,61 +1462,158 @@
     const format = btn ? btn.dataset.format : null;
     if (!format) return;
     formatMenu.style.display = "none";
-    if (format === "cancel" || !pendingElement) {
-      pendingElement = null;
+    if (format === "cancel" || !pendingElements.length) {
+      pendingElements = [];
       return;
     }
-    const el = pendingElement;
-    pendingElement = null;
-    if (format === "pdf") exportAsPDF(el);
-    if (format === "docx") exportAsDocx(el);
+    const els = pendingElements;
+    pendingElements = [];
+    if (format === "pdf") exportAsPDF(els);
+    if (format === "docx") exportAsDocx(els);
   });
 
   let pickerActive = false;
+  let pickedEls = [];
+  const selectedBoxes = [];
+
+  /* Sort picked elements into conversation (DOM) order so the exported
+     document reads top-to-bottom regardless of click order. */
+  function domOrder(els) {
+    return els.slice().sort((a, b) =>
+      a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+  }
+
+  function updatePickerBanner() {
+    const msg = pickerBanner.querySelector("#aie-picker-msg");
+    const btn = pickerBanner.querySelector("#aie-picker-export");
+    if (msg) msg.textContent = pickedEls.length
+      ? pickedEls.length + " selected — click more, click again to deselect, or press Enter"
+      : "Click the responses you want to export — Esc to cancel";
+    if (btn) {
+      btn.textContent = "Export (" + pickedEls.length + ")";
+      btn.style.display = pickedEls.length ? "inline-flex" : "none";
+    }
+  }
+
+  /* Selection overlays are rebuilt on selection change and merely
+     repositioned on scroll/resize — chat sites scroll an inner container,
+     so absolute page coordinates go stale without this. */
+  function positionBox(box, el) {
+    const r = el.getBoundingClientRect();
+    if (!r.width && !r.height) { box.style.display = "none"; return; } // element left the DOM (virtualized list)
+    box.style.display = "block";
+    box.style.top = r.top + window.scrollY + "px";
+    box.style.left = r.left + window.scrollX + "px";
+    box.style.width = r.width + "px";
+    box.style.height = r.height + "px";
+  }
+
+  function redrawSelectedBoxes() {
+    for (const b of selectedBoxes) b.remove();
+    selectedBoxes.length = 0;
+    domOrder(pickedEls).forEach((el, i) => {
+      const box = document.createElement("div");
+      box.className = "aie-selected-box";
+      box.innerHTML = "<span>" + (i + 1) + "</span>";
+      box._aieEl = el;
+      positionBox(box, el);
+      document.body.appendChild(box);
+      selectedBoxes.push(box);
+    });
+  }
+
+  let pickerRaf = 0;
+  function onPickerScroll() {
+    if (pickerRaf) return;
+    pickerRaf = requestAnimationFrame(() => {
+      pickerRaf = 0;
+      for (const b of selectedBoxes) positionBox(b, b._aieEl);
+      highlightBox.style.display = "none"; // hover rect is stale mid-scroll
+    });
+  }
 
   function startPicker() {
     if (pickerActive) return;
     pickerActive = true;
-    pickerBanner.style.display = "block";
+    pickedEls = [];
+    redrawSelectedBoxes();
+    updatePickerBanner();
+    pickerBanner.style.display = "flex";
     document.body.style.cursor = "crosshair";
     document.addEventListener("mousemove", onPickerMove, true);
     document.addEventListener("click", onPickerClick, true);
     document.addEventListener("keydown", onPickerKey, true);
+    document.addEventListener("scroll", onPickerScroll, true);
+    window.addEventListener("resize", onPickerScroll);
   }
 
   function stopPicker() {
     pickerActive = false;
+    pickedEls = [];
+    for (const b of selectedBoxes) b.remove();
+    selectedBoxes.length = 0;
     pickerBanner.style.display = "none";
     highlightBox.style.display = "none";
+    highlightBox.classList.remove("aie-remove");
     document.body.style.cursor = "";
     document.removeEventListener("mousemove", onPickerMove, true);
     document.removeEventListener("click", onPickerClick, true);
     document.removeEventListener("keydown", onPickerKey, true);
+    document.removeEventListener("scroll", onPickerScroll, true);
+    window.removeEventListener("resize", onPickerScroll);
+  }
+
+  function finishPicker() {
+    if (!pickedEls.length) {
+      showToast("Nothing selected yet — click a response first.", true);
+      return;
+    }
+    const els = domOrder(pickedEls);
+    stopPicker();
+    pendingElements = els;
+    formatMenu.style.display = "flex";
   }
 
   function onPickerMove(e) {
     const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (!el || el === highlightBox || el === pickerBanner || el === fab) return;
-    const rect = el.getBoundingClientRect();
-    highlightBox.style.display = "block";
-    highlightBox.style.top = rect.top + window.scrollY + "px";
-    highlightBox.style.left = rect.left + window.scrollX + "px";
-    highlightBox.style.width = rect.width + "px";
-    highlightBox.style.height = rect.height + "px";
+    if (!el || el === highlightBox || pickerBanner.contains(el) || el === fab) {
+      highlightBox.style.display = "none";
+      return;
+    }
+    // Red dashed = this click would DESELECT the response under the cursor.
+    const overPicked = pickedEls.some((p) => p === el || p.contains(el));
+    highlightBox.classList.toggle("aie-remove", overPicked);
+    positionBox(highlightBox, el);
   }
 
   function onPickerClick(e) {
     e.preventDefault();
     e.stopPropagation();
+    if (pickerBanner.contains(e.target)) {
+      if (e.target.closest("#aie-picker-export")) finishPicker();
+      else if (e.target.closest("#aie-picker-cancel")) stopPicker();
+      return;
+    }
+    if (e.target === fab || menu.contains(e.target) || formatMenu.contains(e.target)) return;
     const el = document.elementFromPoint(e.clientX, e.clientY);
-    stopPicker();
-    if (!el) return;
-    pendingElement = el;
-    formatMenu.style.display = "flex";
+    if (!el || el === highlightBox) return;
+    // Toggle: clicking a selected response (or anything inside it) deselects it.
+    const idx = pickedEls.findIndex((p) => p === el || p.contains(el));
+    if (idx !== -1) pickedEls.splice(idx, 1);
+    else pickedEls.push(el);
+    redrawSelectedBoxes();
+    updatePickerBanner();
+    onPickerMove(e); // refresh hover state immediately (add ↔ remove)
   }
 
   function onPickerKey(e) {
-    if (e.key === "Escape") stopPicker();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      stopPicker();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      finishPicker();
+    }
   }
 
   /* Debug handle — lets you inspect extraction in DevTools:

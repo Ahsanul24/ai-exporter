@@ -2,13 +2,14 @@
 
 A Chrome extension (Manifest V3) that exports any response from **ChatGPT**, **Gemini**, or **Claude** as a clean, downloadable **PDF** or **Word (.docx)** file — with real selectable text, proper headings, code blocks, tables, lists, and true 2D math rendering (stacked fractions, radicals, boxed equations).
 
-**Current version:** 3.3.0
+**Current version:** 3.4.0
 
 ---
 
 ## ✨ Features
 
 - **One-click export** of the latest AI response, or point-and-click any message on the page.
+- **Multi-select** — pick several responses in one pass; they're merged into a single PDF/Word document in conversation order, separated by rules.
 - **PDF output** rendered natively with jsPDF's text API — real selectable text, never a blank screenshot, correct on light *and* dark site themes.
 - **Word output** generated as native OOXML — display equations become **real Word equations (OMML)**: stacked fractions, radicals, super/subscripts, and boxed frames, fully editable in Word's own equation editor.
 - **True 2D math in PDF** — a built-in layout engine renders LaTeX with stacked fractions, scaled radicals with vinculum bars, raised superscripts, italic variables, and `\boxed{}` frames, visually matching KaTeX.
@@ -47,7 +48,7 @@ Chrome caches content scripts, so after replacing the files you **must**:
 
 1. Go to `chrome://extensions` and click the **reload (circular arrow)** icon on the extension card.
 2. **Refresh the chat tab** (F5). Already-open tabs keep running the old script until refreshed — this is the #1 reason updates appear "not applied".
-3. Verify: open DevTools (F12) → Console → you should see `[AI Exporter] v3.3.0 active on ...`.
+3. Verify: open DevTools (F12) → Console → you should see `[AI Exporter] v3.4.0 active on ...`.
 
 ---
 
@@ -64,17 +65,18 @@ After the page loads, a round purple button with a download arrow sits at the **
 3. Choose the output format — **PDF** (red icon) or **Word (.docx)** (blue icon).
 4. The file downloads immediately and a confirmation toast appears at the bottom of the screen.
 
-### Exporting a specific response (picker mode)
+### Exporting specific responses (picker mode — supports multi-select)
 
-Use this when you want an older message, or when auto-detect grabs the wrong element:
+Use this to export an older message, several responses at once, or when auto-detect grabs the wrong element:
 
 1. Click the floating button and choose **Click to pick a response** (target icon).
 2. A banner appears at the top and the cursor becomes a crosshair. Moving the mouse highlights the element under it with a purple outline.
-3. Click the message (or any element) you want to export.
-4. Choose **PDF** or **Word (.docx)** from the format menu.
-5. Press **Esc** at any time to cancel picking.
+3. Click each response you want to export. Selected responses get a **green outline with a number badge** showing their order in the final document. Hovering a selected response turns the outline **red dashed** — clicking then deselects it. Selections stay in place while you scroll.
+4. Press **Enter** or click the green **Export (n)** button in the banner when you're done selecting.
+5. Choose **PDF** or **Word (.docx)** from the format menu — all selected responses are merged into **one document**, in conversation order (top to bottom), separated by horizontal rules.
+6. Press **Esc** — or click the **✕** in the banner — at any time to cancel picking.
 
-> **Tip:** Picker mode exports exactly the element you click — you can select a single code block, one table, or an entire conversation container.
+> **Tip:** Picker mode exports exactly the elements you click — you can select a single code block, one table, several answers from different parts of the conversation, or an entire conversation container.
 
 ### Output files
 
@@ -108,7 +110,7 @@ Example: `AIO-ChatGPT-response-2026-07-15-14-30-05.pdf`
 | "Couldn't auto-detect a response" | The site changed its markup — use **picker mode** (always works). |
 | Export looks stale / fixes "not applied" | The tab is running the old cached script — hit the reload icon on the extension card **and** refresh the tab. |
 | Wrong element exported | Use picker mode and click the exact message body. |
-| Console check | DevTools (F12) → Console should log `[AI Exporter] v3.3.0 active on <Site>`. |
+| Console check | DevTools (F12) → Console should log `[AI Exporter] v3.4.0 active on <Site>`. |
 
 ### Known limitations
 
