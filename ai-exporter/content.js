@@ -11,14 +11,17 @@
    MathML source into correctly-ordered plain text at extraction time.
    PDF is then rendered natively with jsPDF's text API (real selectable
    text — cannot be blank), and Word from clean generated HTML. Both
-   formats share the same content model, so they stay consistent. */
+   formats share the same content model, so they stay consistent.
+   Bengali (বাংলা): jsPDF cannot shape complex scripts, so Bengali segments
+   are rendered by the browser onto a hi-res canvas and embedded as inline
+   images; Word uses Nirmala UI as the complex-script font. */
 (function () {
   "use strict";
 
   if (window.__aieInjected) return;
   window.__aieInjected = true;
 
-  const VERSION = "3.4.0";
+  const VERSION = "3.5.0";
 
   const HOST = location.hostname;
 
@@ -590,6 +593,58 @@
   const FONT_RANGES = [[0x20, 0xff], [0x370, 0x3ff], [0x2010, 0x205f], [0x2070, 0x209f], [0x2150, 0x218f], [0x2190, 0x21ff], [0x2200, 0x22ff], [0x2500, 0x25ff]];
   const inFontRange = (cp) => FONT_RANGES.some((r) => cp >= r[0] && cp <= r[1]);
 
+  /* Bengali (বাংলা) support. jsPDF has no complex-script shaping engine, so
+     even an embedded Bengali font would render conjuncts (ক্ষ) and pre-base
+     matras (কি) wrong. Instead, Bengali segments are drawn by the BROWSER
+     onto a high-resolution canvas (Chrome shapes Bangla perfectly) and
+     placed into the PDF as inline images at the exact pen position; the
+     surrounding Latin text stays real selectable jsPDF text. */
+  const BN_RE = new RegExp("[\\u0980-\\u09FF\\u0964\\u0965]"); // Bengali block + danda
+  const BN_SEG_SPLIT = new RegExp("([\\u0980-\\u09FF\\u0964\\u0965\\u200C\\u200D]+)"); // odd indices = Bengali (incl. ZWNJ/ZWJ)
+  const BN_SCALE = 3; // supersampling factor — keeps print output crisp
+  const BN_FONT_STACK = '"Noto Sans Bengali","Nirmala UI","Vrinda","Bangla MN","Kohinoor Bangla",sans-serif';
+  const bnMeasureCtx = document.createElement("canvas").getContext("2d");
+  const bnImgCache = {};
+
+  function bnFontCss(px, bold, italic) {
+    return (italic ? "italic " : "") + (bold ? "600 " : "400 ") + px + "px " + BN_FONT_STACK;
+  }
+
+  function bnTextWidth(text, size, bold, italic) {
+    bnMeasureCtx.font = bnFontCss(size * BN_SCALE, bold, italic);
+    return bnMeasureCtx.measureText(text).width / BN_SCALE;
+  }
+
+  function bnRenderImage(text, size, bold, italic, color) {
+    const key = size + "|" + (bold ? 1 : 0) + (italic ? 1 : 0) + "|" + color.join() + "|" + text;
+    if (bnImgCache[key]) return bnImgCache[key];
+    const S = BN_SCALE;
+    const font = bnFontCss(size * S, bold, italic);
+    bnMeasureCtx.font = font;
+    const m = bnMeasureCtx.measureText(text);
+    const asc = Math.ceil(m.fontBoundingBoxAscent !== undefined ? m.fontBoundingBoxAscent : size * S);
+    const desc = Math.ceil(m.fontBoundingBoxDescent !== undefined ? m.fontBoundingBoxDescent : size * S * 0.35);
+    const pad = Math.ceil(size * S * 0.2); // matras can overhang the advance width
+    const cv = document.createElement("canvas");
+    cv.width = Math.max(1, Math.ceil(m.width) + 2 * pad);
+    cv.height = Math.max(1, asc + desc + 2);
+    const ctx = cv.getContext("2d");
+    ctx.font = font;
+    ctx.fillStyle = "rgb(" + color[0] + "," + color[1] + "," + color[2] + ")";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(text, pad, asc);
+    const img = {
+      url: cv.toDataURL("image/png"),
+      adv: m.width / S,   // pen advance in pt (excludes overhang padding)
+      padPt: pad / S,
+      wPt: cv.width / S,
+      hPt: cv.height / S,
+      ascPt: asc / S,
+    };
+    bnImgCache[key] = img;
+    return img;
+  }
+
   function pdfSafe(s, unicodeOK) {
     if (!unicodeOK) {
       s = s.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (m) => "^" + m.split("").map((c) => SUP_REV[c]).join(""));
@@ -603,10 +658,15 @@
       "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'", "…": "...",
       "\u00A0": " ",
     };
+    const hasBengali = BN_RE.test(s);
     let out = "";
     for (const ch of s) {
       const cp = ch.codePointAt(0);
       if (ch === "\n" || cp <= 255) out += ch;
+      // Bengali passes through: it is rendered via the canvas path, not the
+      // embedded font (which has no Bengali glyphs and no shaping engine).
+      else if ((cp >= 0x0980 && cp <= 0x09ff) || cp === 0x0964 || cp === 0x0965) out += ch;
+      else if (hasBengali && (cp === 0x200c || cp === 0x200d)) out += ch; // ZWNJ/ZWJ shape conjuncts
       else if (unicodeOK && inFontRange(cp)) out += ch;
       else if (map[ch] !== undefined) out += map[ch];
       /* silently drop anything the font can't render (emoji, etc.) */
@@ -671,6 +731,67 @@
     };
 
     /* -------------------------------------------------------------------
+     * Mixed Latin/Bengali helpers. Bengali segments are measured and drawn
+     * via the browser canvas (bnRenderImage); everything else stays native
+     * jsPDF text. Caller must set the desired jsPDF font/size first, since
+     * the Latin parts use doc.getTextWidth / doc.text directly.
+     * ----------------------------------------------------------------- */
+    function mixedWidth(t, size, bold, italic) {
+      if (!BN_RE.test(t)) return doc.getTextWidth(t);
+      const segs = t.split(BN_SEG_SPLIT);
+      let w = 0;
+      for (let i = 0; i < segs.length; i++) {
+        if (!segs[i]) continue;
+        w += i % 2 ? bnTextWidth(segs[i], size, bold, italic) : doc.getTextWidth(segs[i]);
+      }
+      return w;
+    }
+
+    function drawMixed(t, x, baseY, size, o) {
+      o = o || {};
+      if (!BN_RE.test(t)) {
+        doc.text(t, x, baseY);
+        return doc.getTextWidth(t);
+      }
+      const color = o.color || [26, 26, 26];
+      const segs = t.split(BN_SEG_SPLIT);
+      let cx = x;
+      for (let i = 0; i < segs.length; i++) {
+        if (!segs[i]) continue;
+        if (i % 2) {
+          const img = bnRenderImage(segs[i], size, !!o.bold, !!o.italic, color);
+          doc.addImage(img.url, "PNG", cx - img.padPt, baseY - img.ascPt, img.wPt, img.hPt);
+          cx += img.adv;
+        } else {
+          doc.text(segs[i], cx, baseY);
+          cx += doc.getTextWidth(segs[i]);
+        }
+      }
+      return cx - x;
+    }
+
+    // splitTextToSize replacement that measures Bengali correctly
+    function wrapMixed(t, availW, size, bold, italic) {
+      if (!BN_RE.test(t)) return doc.splitTextToSize(t === "" ? " " : t, availW);
+      const lines = [];
+      let line = "", lineW = 0;
+      for (const tk of t.split(/(\s+)/)) {
+        if (!tk) continue;
+        const w = mixedWidth(tk, size, bold, italic);
+        if (line && lineW + w > availW && !/^\s+$/.test(tk)) {
+          lines.push(line.replace(/\s+$/, ""));
+          line = "";
+          lineW = 0;
+        }
+        if (!line && /^\s+$/.test(tk)) continue;
+        line += tk;
+        lineW += w;
+      }
+      if (line.trim() || !lines.length) lines.push(line || " ");
+      return lines;
+    }
+
+    /* -------------------------------------------------------------------
      * 2D math engine: renders the LaTeX AST with stacked fractions, scaled
      * radicals with vinculum bars, raised/lowered scripts, and \boxed
      * frames — visually matching KaTeX display math.
@@ -697,7 +818,7 @@
         case "var":
         case "text": {
           setMathFont(n, size);
-          return { w: doc.getTextWidth(pdfSafe(n.s, UNI)), h: size * 0.72, d: size * 0.22 };
+          return { w: mixedWidth(pdfSafe(n.s, UNI), size, false, n.t === "var"), h: size * 0.72, d: size * 0.22 };
         }
         case "frac": {
           const mn = mMeasure(n.num, size), md = mMeasure(n.den, size);
@@ -752,8 +873,7 @@
         case "text": {
           setMathFont(n, size);
           const t = pdfSafe(n.s, UNI);
-          doc.text(t, x, y0);
-          return doc.getTextWidth(t);
+          return drawMixed(t, x, y0, size, { italic: n.t === "var" });
         }
         case "frac": {
           const m = mMeasure(n, size);
@@ -859,7 +979,7 @@
         for (const r of runs) {
           setRunFont(r, size, o.forceBold);
           const t = pdfSafe(r.text.replace(/\n/g, " "), r.code ? UNI_CODE : UNI);
-          const w = doc.getTextWidth(t);
+          const w = mixedWidth(t, size, o.forceBold || r.bold, r.italic);
           segs.push([r, t, w]);
           total += w;
         }
@@ -868,7 +988,7 @@
           let cx = M + (maxW - total) / 2;
           for (const seg of segs) {
             setRunFont(seg[0], size, o.forceBold);
-            doc.text(seg[1], cx, y + size);
+            drawMixed(seg[1], cx, y + size, size, { bold: o.forceBold || seg[0].bold, italic: seg[0].italic, color });
             cx += seg[2];
           }
           y += lh;
@@ -888,17 +1008,18 @@
       };
       for (const r of runs) {
         setRunFont(r, size, o.forceBold);
+        const rBold = !!(o.forceBold || r.bold);
         const parts = pdfSafe(r.text, r.code ? UNI_CODE : UNI).split(/(\s+|\n)/);
         for (const p of parts) {
           if (!p) continue;
           if (p === "\n") { newline(); continue; }
-          const w = doc.getTextWidth(p);
+          const w = mixedWidth(p, size, rBold, r.italic);
           if (/^\s+$/.test(p)) {
             if (lineHasContent && x + w <= M + maxW) { x += w; }
             continue;
           }
           if (x + w > M + maxW && lineHasContent) newline();
-          doc.text(p, x, y + size);
+          drawMixed(p, x, y + size, size, { bold: rBold, italic: r.italic, color });
           x += w;
           lineHasContent = true;
           first = false;
@@ -919,7 +1040,7 @@
       // line fits instead of wrapping (down to a readable minimum).
       let widest = 0;
       raw.forEach((l) => {
-        const w = doc.getTextWidth(l === "" ? " " : l);
+        const w = mixedWidth(l === "" ? " " : l, size, false, false);
         if (w > widest) widest = w;
       });
       const avail = maxW - 2 * pad;
@@ -930,7 +1051,7 @@
       const lh = size * 1.45;
       const lines = [];
       raw.forEach((l) => {
-        const wrapped = doc.splitTextToSize(l === "" ? " " : l, avail);
+        const wrapped = wrapMixed(l === "" ? " " : l, avail, size, false, false);
         wrapped.forEach((w) => lines.push(w));
       });
       y += 4;
@@ -939,7 +1060,7 @@
         doc.setFillColor(244, 244, 245);
         doc.rect(M, y, maxW, lh, "F");
         doc.setTextColor(31, 41, 55);
-        doc.text(line, M + pad, y + size);
+        drawMixed(line, M + pad, y + size, size, { color: [31, 41, 55] });
         y += lh;
       }
       y += 10;
@@ -958,7 +1079,7 @@
         let maxLines = 1;
         for (let c = 0; c < cols; c++) {
           const t = pdfSafe(row[c] || "", UNI);
-          const wrapped = doc.splitTextToSize(t === "" ? " " : t, colW - 2 * pad);
+          const wrapped = wrapMixed(t === "" ? " " : t, colW - 2 * pad, size, isHead, false);
           cellLines.push(wrapped);
           if (wrapped.length > maxLines) maxLines = wrapped.length;
         }
@@ -973,7 +1094,7 @@
           doc.rect(M + c * colW, y, colW, rowH);
           doc.setTextColor(26, 26, 26);
           cellLines[c].forEach((line, li) => {
-            doc.text(line, M + c * colW + pad, y + pad + size + li * lh - 2);
+            drawMixed(line, M + c * colW + pad, y + pad + size + li * lh - 2, size, { bold: isHead });
           });
         }
         y += rowH;
@@ -1083,9 +1204,10 @@
     const o = opts || {};
     return runs.map((r) => {
       const props = [];
-      if (o.forceBold || r.bold) props.push("<w:b/>");
-      if (r.italic) props.push("<w:i/>");
-      if (r.code) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:shd w:val="clear" w:fill="F4F4F5"/>');
+      // Complex-script twins (bCs/iCs) so Bengali text is bolded/italicized too
+      if (o.forceBold || r.bold) props.push("<w:b/><w:bCs/>");
+      if (r.italic) props.push("<w:i/><w:iCs/>");
+      if (r.code) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Nirmala UI"/><w:shd w:val="clear" w:fill="F4F4F5"/>');
       if (o.size) props.push('<w:sz w:val="' + o.size + '"/><w:szCs w:val="' + o.size + '"/>');
       if (o.color) props.push('<w:color w:val="' + o.color + '"/>');
       const rPr = props.length ? "<w:rPr>" + props.join("") + "</w:rPr>" : "";
@@ -1141,7 +1263,7 @@
         lines.forEach((line) => {
           parts.push(wp(
             '<w:shd w:val="clear" w:fill="F4F4F5"/><w:spacing w:after="0" w:line="276" w:lineRule="auto"/>' + quotePPr,
-            '<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">' + xesc(line === "" ? " " : line) + "</w:t></w:r>"
+            '<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Nirmala UI"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">' + xesc(line === "" ? " " : line) + "</w:t></w:r>"
           ));
         });
         parts.push(wp('<w:spacing w:after="120"/>', ""));
@@ -1165,7 +1287,7 @@
           row.forEach((cell) => {
             t += "<w:tc><w:tcPr>" + (isHead ? '<w:shd w:val="clear" w:fill="F3F4F6"/>' : "") + '<w:tcMar><w:left w:w="80" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tcMar></w:tcPr>' +
               wp('<w:spacing w:after="40" w:before="40"/>',
-                "<w:r>" + (isHead ? "<w:rPr><w:b/></w:rPr>" : "") + '<w:t xml:space="preserve">' + xesc(cell) + "</w:t></w:r>") +
+                "<w:r>" + (isHead ? "<w:rPr><w:b/><w:bCs/></w:rPr>" : "") + '<w:t xml:space="preserve">' + xesc(cell) + "</w:t></w:r>") +
               "</w:tc>";
           });
           t += "</w:tr>";
@@ -1206,7 +1328,10 @@
   const DOCX_STYLES = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
     '<w:docDefaults><w:rPrDefault><w:rPr>' +
-    '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>' +
+    /* w:cs is the COMPLEX-SCRIPT font — it must be one with Bengali glyphs
+       (Nirmala UI ships with Windows; Word substitutes on other OSes),
+       otherwise Bangla text shows as tofu boxes. */
+    '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Nirmala UI"/>' +
     '<w:sz w:val="22"/><w:szCs w:val="22"/><w:color w:val="1A1A1A"/>' +
     "</w:rPr></w:rPrDefault>" +
     '<w:pPrDefault><w:pPr><w:spacing w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault>' +
@@ -1618,5 +1743,5 @@
 
   /* Debug handle — lets you inspect extraction in DevTools:
      __aieDebug.extractBlocks(document.querySelector('...')) */
-  window.__aieDebug = { VERSION, extractBlocks, texToPlainText, parseTex, buildPdf, docxDocumentXml, docxPackageFiles, buildDocxBlob, findLastAssistantMessage };
+  window.__aieDebug = { VERSION, extractBlocks, texToPlainText, parseTex, buildPdf, docxDocumentXml, docxPackageFiles, buildDocxBlob, findLastAssistantMessage, pdfSafe };
 })();

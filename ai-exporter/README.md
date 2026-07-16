@@ -15,6 +15,7 @@ A Chrome extension (Manifest V3) that exports any response from **ChatGPT**, **G
 - **True 2D math in PDF** — a built-in layout engine renders LaTeX with stacked fractions, scaled radicals with vinculum bars, raised superscripts, italic variables, and `\boxed{}` frames, visually matching KaTeX.
 - **Full content model** — headings, bold/italic/inline-code runs, fenced code blocks, ordered/unordered lists (nested), tables with borders, block quotes, and horizontal rules all survive the export.
 - **Unicode-safe** — embedded subsetted DejaVu fonts cover Greek letters, `π √ ≥ ≈ →`, superscripts like `r³` and `10⁶`, and box-drawing characters in ASCII diagrams.
+- **Bangla (বাংলা) support** — Bengali text exports correctly in both formats. PDF renders Bengali via the browser's own text shaper (correct conjuncts like ক্ষ and matras like কি) as crisp inline images, mixed seamlessly with selectable Latin text; Word uses Nirmala UI as the complex-script font, so Bangla stays real editable text.
 - **100% local** — no server, no analytics, no data leaves your machine. All libraries are bundled (MV3-compliant, no remote code).
 
 ## 🌐 Supported sites
