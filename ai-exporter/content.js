@@ -130,7 +130,20 @@
 
   function texToPlainText(tex) {
     if (!tex) return "";
+    // Pre-process matrix environments into readable plain text
+    function flattenMatrices(str) {
+      return str.replace(
+        /\\begin\{([bpvVB]?matrix|smallmatrix)\}([\s\S]*?)\\end\{([bpvVB]?matrix|smallmatrix)\}/g,
+        (_, _env, body) => {
+          const rows = body.split(/\\\\/)
+            .map(r => r.split("&").map(c => c.trim()).join(", "))
+            .map(r => r.trim()).filter(Boolean);
+          return "[" + rows.join("; ") + "]";
+        }
+      );
+    }
     function process(str) {
+      str = flattenMatrices(str);
       let out = "";
       for (let i = 0; i < str.length; i++) {
         if (str.startsWith("\\frac", i) || str.startsWith("\\dfrac", i) || str.startsWith("\\tfrac", i)) {
@@ -334,6 +347,42 @@
             items.push({ t: "sqrt", arg: parseArg() });
           } else if (cmd === "boxed") {
             items.push({ t: "box", child: parseArg() });
+          } else if (cmd === "begin") {
+            // Parse matrix environments: bmatrix, pmatrix, matrix, vmatrix, Vmatrix, Bmatrix, smallmatrix
+            skipSp();
+            const [envName, ni] = readBraceGroup(s, i);
+            i = ni;
+            const matrixEnvs = { bmatrix: "[", pmatrix: "(", matrix: "", vmatrix: "|", Vmatrix: "\u2016", Bmatrix: "{", smallmatrix: "" };
+            if (matrixEnvs.hasOwnProperty(envName)) {
+              const delim = matrixEnvs[envName];
+              const endTag = "\\end{" + envName + "}";
+              const endIdx = s.indexOf(endTag, i);
+              const body = endIdx !== -1 ? s.slice(i, endIdx) : s.slice(i);
+              if (endIdx !== -1) i = endIdx + endTag.length;
+              else i = s.length;
+              // Parse rows (separated by \\) and columns (separated by &)
+              const rows = [];
+              for (const rowStr of body.split(/\\\\/)) {
+                const cols = rowStr.split("&");
+                const parsedCols = cols.map(colStr => {
+                  const savedI = i;
+                  // Use a fresh parse pass for each cell
+                  const cellAst = parseTex(colStr.trim());
+                  return cellAst;
+                });
+                if (parsedCols.some(c => c.items && c.items.length)) rows.push(parsedCols);
+              }
+              if (rows.length) items.push({ t: "matrix", rows, delim });
+            } else {
+              // Unknown environment — skip to matching \end{envName}
+              const endTag2 = "\\end{" + envName + "}";
+              const endIdx2 = s.indexOf(endTag2, i);
+              if (endIdx2 !== -1) i = endIdx2 + endTag2.length;
+            }
+          } else if (cmd === "end") {
+            // Should have been consumed by \begin handler; skip
+            skipSp();
+            if (s[i] === "{") { const c = s.indexOf("}", i); if (c !== -1) i = c + 1; }
           } else if (cmd === "text" || cmd === "mathrm" || cmd === "operatorname") {
             skipSp();
             const [str, ni] = readBraceGroup(s, i);
@@ -803,6 +852,26 @@
       doc.setFontSize(size);
     };
 
+    // Compute per-column widths and per-row heights/depths for a matrix node
+    function mMatrixLayout(n, size) {
+      const numCols = Math.max(...n.rows.map(r => r.length));
+      const colW = new Array(numCols).fill(0);
+      const rowH = [], rowD = [];
+      for (const row of n.rows) {
+        let rh = size * 0.72, rd = size * 0.22;
+        for (let c = 0; c < numCols; c++) {
+          const cell = row[c];
+          if (!cell) continue;
+          const m = mMeasure(cell, size);
+          if (m.w > colW[c]) colW[c] = m.w;
+          if (m.h > rh) rh = m.h;
+          if (m.d > rd) rd = m.d;
+        }
+        rowH.push(rh); rowD.push(rd);
+      }
+      return { colW, rowH, rowD };
+    }
+
     function mMeasure(n, size) {
       switch (n.t) {
         case "seq": {
@@ -857,8 +926,40 @@
           const m = mMeasure(n.child, size);
           return { w: m.w + 14, h: m.h + 8, d: m.d + 8 };
         }
+        case "matrix": {
+          const layout = mMatrixLayout(n, size);
+          const colGap = size * 0.8, rowGap = size * 0.4;
+          const innerW = layout.colW.reduce((a, b) => a + b, 0) + Math.max(0, layout.colW.length - 1) * colGap;
+          const innerH = layout.rowH.reduce((a, b) => a + b, 0) + layout.rowD.reduce((a, b) => a + b, 0) + Math.max(0, n.rows.length - 1) * rowGap;
+          const bracketW = n.delim ? size * 0.45 : 0;
+          const totalW = innerW + 2 * bracketW + 2 * size * 0.15;
+          const totalH = innerH + size * 0.3; // top/bottom padding
+          return { w: totalW, h: totalH / 2 + size * 0.1, d: totalH / 2 - size * 0.1 };
+        }
         default:
           return { w: 0, h: 0, d: 0 };
+      }
+    }
+
+    // Draw a matrix bracket ([ or ( etc.) at position (bx, topY) spanning height H
+    function drawBracket(delim, bx, topY, H, lw, isLeft) {
+      const arm = Math.max(lw * 2, H * 0.08);
+      doc.setLineWidth(lw);
+      if (delim === "[" || delim === "{") {
+        // Square bracket: three-sided
+        const ex = isLeft ? bx + arm : bx - arm;
+        doc.line(bx, topY, ex, topY);
+        doc.line(bx, topY, bx, topY + H);
+        doc.line(bx, topY + H, ex, topY + H);
+      } else if (delim === "(") {
+        // Curved paren approximation via lines
+        doc.line(bx, topY, bx + (isLeft ? arm : -arm), topY + H * 0.15);
+        doc.line(bx + (isLeft ? arm : -arm), topY + H * 0.15, bx + (isLeft ? arm * 0.3 : -arm * 0.3), topY + H / 2);
+        doc.line(bx + (isLeft ? arm * 0.3 : -arm * 0.3), topY + H / 2, bx + (isLeft ? arm : -arm), topY + H * 0.85);
+        doc.line(bx + (isLeft ? arm : -arm), topY + H * 0.85, bx, topY + H);
+      } else if (delim === "|" || delim === "\u2016") {
+        doc.line(bx, topY, bx, topY + H);
+        if (delim === "\u2016") doc.line(bx + (isLeft ? 2 : -2), topY, bx + (isLeft ? 2 : -2), topY + H);
       }
     }
 
@@ -928,6 +1029,44 @@
           doc.setLineWidth(0.8);
           doc.rect(x + 1, y0 - m.h + 1, m.w - 2, m.h + m.d - 2);
           mDraw(n.child, x + 7, y0, size);
+          return m.w;
+        }
+        case "matrix": {
+          const m = mMeasure(n, size);
+          const layout = mMatrixLayout(n, size);
+          const colGap = size * 0.8, rowGap = size * 0.4;
+          const bracketW = n.delim ? size * 0.45 : 0;
+          const padX = size * 0.15;
+          const innerX = x + bracketW + padX;
+          const totalH = m.h + m.d;
+          const topY = y0 - m.h;
+
+          // Draw brackets
+          if (n.delim) {
+            const lw = Math.max(0.8, size * 0.06);
+            const closingDelim = n.delim === "(" ? ")" : n.delim === "{" ? "}" : n.delim;
+            drawBracket(n.delim, x + bracketW * 0.15, topY, totalH, lw, true);
+            drawBracket(closingDelim, x + m.w - bracketW * 0.15, topY, totalH, lw, false);
+          }
+
+          // Draw cells
+          let curY = topY + size * 0.15;
+          for (let r = 0; r < n.rows.length; r++) {
+            const rh = layout.rowH[r], rd = layout.rowD[r];
+            const cellBaseline = curY + rh;
+            let curX = innerX;
+            for (let c = 0; c < n.rows[r].length; c++) {
+              const cell = n.rows[r][c];
+              const cw = layout.colW[c];
+              if (cell) {
+                const cm = mMeasure(cell, size);
+                // Center each cell horizontally within its column
+                mDraw(cell, curX + (cw - cm.w) / 2, cellBaseline, size);
+              }
+              curX += cw + colGap;
+            }
+            curY += rh + rd + rowGap;
+          }
           return m.w;
         }
         default:
@@ -1195,6 +1334,36 @@
       }
       case "box":
         return "<m:borderBox><m:e>" + astToOmml(n.child) + "</m:e></m:borderBox>";
+      case "matrix": {
+        // OMML matrix: <m:m> with bracket properties and rows/cols
+        const delimChar = n.delim || "";
+        const closingDelim = delimChar === "(" ? ")" : delimChar === "{" ? "}" : delimChar === "[" ? "]" : delimChar === "|" ? "|" : delimChar === "\u2016" ? "\u2016" : "";
+        const begChr = xesc(delimChar);
+        const endChr = xesc(closingDelim);
+        const numCols = Math.max(...n.rows.map(r => r.length));
+        // Column spacing rules (one per column)
+        const colRules = Array.from({ length: numCols }, (_, ci) =>
+          '<m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="center"/></m:mcPr></m:mc>'
+        ).join("");
+        let mml = '<m:m><m:mPr>';
+        if (delimChar) {
+          mml += '<m:mcs>' + colRules + '</m:mcs>';
+          mml += '<m:begChr m:val="' + begChr + '"/><m:endChr m:val="' + endChr + '"/>';
+        } else {
+          mml += '<m:mcs>' + colRules + '</m:mcs>';
+        }
+        mml += '</m:mPr>';
+        for (const row of n.rows) {
+          mml += '<m:mr>';
+          for (let c = 0; c < numCols; c++) {
+            const cell = row[c];
+            mml += '<m:e>' + (cell ? astToOmml(cell) : '') + '</m:e>';
+          }
+          mml += '</m:mr>';
+        }
+        mml += '</m:m>';
+        return mml;
+      }
       default:
         return "";
     }
